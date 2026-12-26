@@ -1,9 +1,8 @@
 ﻿# 先用默认参数成功构建一次，以便本测试复用 npm 离线缓存。
-param([ValidateSet('Standard','Full')][string]$Edition = 'Standard')
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $scratch = Join-Path $env:TEMP ('dsh-test 便携-' + [guid]::NewGuid().ToString('N'))
-$out = Join-Path $scratch 'dist'
+$out = Join-Path $scratch 'dist-full'
 $exe = Join-Path $out '启动 DeepSeek Harness.exe'
 $portFile = Join-Path $out 'port.txt'
 $log = Join-Path $out 'dsh-console.log'
@@ -13,11 +12,10 @@ $first = $null
 $listener = $null
 function Assert-True($ok, $message) { if (-not $ok) { throw $message } }
 function Build-Test([string[]]$options, [switch]$expectFailure) {
-    if ($options -notcontains '-OutDir') { $options += @('-OutDir', $out) }
     $previous = $ErrorActionPreference
     try {
         $ErrorActionPreference = 'Continue'
-        $output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $scratch "build.ps1") -Edition $Edition @options 2>&1
+        $output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $scratch "build.ps1") @options 2>&1
         $code = $LASTEXITCODE
     } finally { $ErrorActionPreference = $previous }
     if (($code -ne 0) -ne [bool]$expectFailure) { throw ($output | Out-String) }
@@ -91,11 +89,14 @@ try {
         Assert-True (-not ($names -match '^(data[/\\]|private\.txt|port\.txt|dsh-console\.log)')) 'ZIP 收录了本机数据'
         Assert-True ($names -contains 'portable.json') '缺少更新元数据'
         Assert-True ($names -contains 'node_modules/@deepseek-ai/libreoffice-kit-win32-x64/bin/dsoffice.exe') '缺少原生 Office 引擎'
-        if ($Edition -eq 'Full') {
-            Assert-True (@($names -match '\.js\.map$').Count -gt 0) '完整版缺少源码映射'
-        } else {
-            Assert-True (-not ($names -match '(\.js\.map|\.d\.ts|\.pdb)$|node-pty/prebuilds/win32-arm64/')) '精简遗漏'
-        }
+        Assert-True (@($names -match '\.js\.map$').Count -gt 0) '完整版缺少源码映射'
+        $meta = Get-Content -LiteralPath (Join-Path $out 'portable.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        Assert-True ($meta.edition -ceq 'Full') '发布元数据应保留 Full 标识'
+        $index = Get-Content -LiteralPath (Join-Path $scratch 'portable-Full.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        $file = "DeepSeek-Harness-Portable-$($meta.version)-Full.zip"
+        Assert-True ($index.assets.Count -eq 1 -and $index.assets[0].name -ceq $file) '完整包与更新清单名称不匹配'
+        $hash = (Get-FileHash -LiteralPath (Join-Path $scratch $file) -Algorithm SHA256).Hash.ToLowerInvariant()
+        Assert-True ($index.assets[0].digest -ceq "sha256:$hash") '更新清单摘要与 ZIP 不一致'
     } finally { $zip.Dispose() }
     Write-Host 'PASS: 发布包排除用户数据并保留中文文件名'
     $assembly = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($exe))

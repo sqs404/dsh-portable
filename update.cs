@@ -32,7 +32,7 @@ internal static class PortableUpdate
     static Bundle Info(string root)
     {
         var info = Json<Bundle>(File.ReadAllText(Path.Combine(root, "portable.json"), Utf8));
-        if (!VersionText.IsMatch(info.version) || !Regex.IsMatch(info.edition, "^(Standard|Full)$"))
+        if (!VersionText.IsMatch(info.version) || info.edition != "Full")
             throw new InvalidDataException("便携版信息无效");
         return info;
     }
@@ -63,9 +63,9 @@ internal static class PortableUpdate
     internal static Asset Select(Release release, Bundle current, bool fullOnly, out string target, out bool delta)
     {
         target = null; delta = false;
-        if (release.draft || release.prerelease || release.assets == null) return null;
+        if (current.edition != "Full" || release.draft || release.prerelease || release.assets == null) return null;
         Asset full = null;
-        string pattern = "^" + Prefix + @"([0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6})-" + current.edition + @"\.zip$";
+        string pattern = "^" + Prefix + @"([0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6})-Full\.zip$";
         foreach (var file in release.assets)
         {
             Match m = Regex.Match(file.name, pattern);
@@ -73,7 +73,7 @@ internal static class PortableUpdate
             full = file; target = m.Groups[1].Value;
         }
         if (full == null || fullOnly) return full;
-        string wanted = Prefix + target + "-" + current.edition + "-from-" + current.version + ".zip";
+        string wanted = Prefix + target + "-Full-from-" + current.version + ".zip";
         foreach (var file in release.assets)
             if (file.name == wanted && file.size > 0 && file.size < full.size && ValidDigest(file))
             { delta = true; return file; }
@@ -101,7 +101,7 @@ internal static class PortableUpdate
         throw new IOException("更新地址重定向过多");
     }
 
-    static Release Latest(string root)
+    static Release Latest()
     {
         try
         {
@@ -116,8 +116,8 @@ internal static class PortableUpdate
             }
         }
 
-        // A per-edition asset avoids the API quota shared by anonymous clients.
-        string url = "https://github.com/" + Repo + "/releases/latest/download/portable-" + Info(root).edition + ".json";
+        // The Full manifest avoids the API quota shared by anonymous clients.
+        string url = "https://github.com/" + Repo + "/releases/latest/download/portable-Full.json";
         using (var response = Get(url))
         using (var reader = new StreamReader(response.GetResponseStream(), Utf8))
         {
@@ -139,13 +139,13 @@ internal static class PortableUpdate
             if (!manual) File.WriteAllText(stamp, "");
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
             Release release;
-            try { release = Latest(root); }
+            try { release = Latest(); }
             catch (WebException error)
             {
                 using (var response = error.Response as HttpWebResponse)
                 {
                     if (response != null && response.StatusCode == HttpStatusCode.NotFound)
-                        return "最新发布尚未提供当前版型的自动更新清单。";
+                        return "最新发布尚未提供完整版自动更新清单。";
                     throw;
                 }
             }
@@ -161,7 +161,7 @@ internal static class PortableUpdate
         var current = Info(root);
         string target; bool delta;
         var file = Select(release, current, File.Exists(Path.Combine(dir, "force-full")), out target, out delta);
-        if (file == null) { File.WriteAllText(stamp, ""); return "没有更新的同版型便携包。"; }
+        if (file == null) { File.WriteAllText(stamp, ""); return "没有更新的完整版。"; }
         Require(ValidDigest(file) && file.size > 0 && file.size < 1024L * 1024 * 1024, "附件大小或 SHA-256 无效");
         string route = release.tag_name == null ? "latest/download/" : "download/" + Uri.EscapeDataString(release.tag_name) + "/";
         string url = "https://github.com/" + Repo + "/releases/" + route + file.name;
@@ -265,7 +265,7 @@ internal static class PortableUpdate
             }
         }
         var next = Info(stage);
-        Require(next.version == item.version && next.edition == current.edition, "更新版型或版本错误");
+        Require(next.version == item.version && next.edition == current.edition, "更新包与目标版本不符");
         Validate(stage);
     }
 

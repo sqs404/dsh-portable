@@ -3,7 +3,6 @@ using System.IO;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.RegularExpressions;
 
 // Build-time only. Walk the fresh npm staging tree, never a user profile.
 public static class PortablePack
@@ -13,30 +12,6 @@ public static class PortablePack
         FileAttributes a = File.GetAttributes(path);
         if ((a & FileAttributes.ReparsePoint) != 0) throw new IOException("Unexpected link: " + path);
         return (a & FileAttributes.Directory) != 0;
-    }
-
-    static readonly Regex DebugFile = new Regex(@"(?:\.(?:[cm]?js|[cm]?ts|css)\.map|\.d\.[cm]?ts|\.pdb)$", RegexOptions.IgnoreCase);
-    static readonly Regex Source = new Regex(@"^(?:openai|zod|@anthropic-ai/sdk|@deepseek-ai/dsh-[^/]+)/src/.+\.(?:[cm]?ts|tsx)$");
-
-    public static void Trim(string modules, string edition)
-    {
-        if (edition == "Standard") Walk(modules, "");
-    }
-
-    static void Walk(string dir, string prefix)
-    {
-        foreach (string path in Directory.GetFileSystemEntries(dir))
-        {
-            string name = prefix + Path.GetFileName(path);
-            if (DirectoryEntry(path))
-            {
-                if (Regex.IsMatch(name, @"^(node-pty|@deepseek-ai/libreoffice-kit/frame-forwarding)/prebuilds/(darwin-[^/]+|linux-[^/]+|win32-arm64)$") ||
-                    Regex.IsMatch(name, @"^node-pty/third_party/conpty/[^/]+/win10-arm64$"))
-                    Directory.Delete(path, true);
-                else Walk(path, name + "/");
-            }
-            else if (DebugFile.IsMatch(name) || Source.IsMatch(name)) File.Delete(path);
-        }
     }
 
     static string Hash(string path)

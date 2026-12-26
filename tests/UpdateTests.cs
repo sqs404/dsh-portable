@@ -28,7 +28,7 @@ class UpdateTests
         Directory.CreateDirectory(lib);
         foreach (string name in Files) File.WriteAllText(Path.Combine(root, name), "fixture");
         File.WriteAllText(Path.Combine(lib, "bin.js"), version);
-        File.WriteAllText(Path.Combine(root, "portable.json"), new JavaScriptSerializer().Serialize(new U.Bundle { edition="Standard", version=version }));
+        File.WriteAllText(Path.Combine(root, "portable.json"), new JavaScriptSerializer().Serialize(new U.Bundle { edition="Full", version=version }));
         File.Copy(typeof(UpdateTests).Assembly.Location, Path.Combine(root, Files[8]), true);
     }
     static void Main(string[] args)
@@ -46,13 +46,15 @@ class UpdateTests
         File.WriteAllText("old/port.txt", "3181"); File.WriteAllText("old/node_modules/obsolete", "old");
         File.WriteAllText("new/node_modules/added", "new");
         PortablePack.Zip(full, next, Files, ""); PortablePack.Zip(patch, next, Files, root);
-        var current = new U.Bundle { edition="Standard", version="1.0.0" };
-        var all = new U.Asset { name="DeepSeek-Harness-Portable-1.1.0-Standard.zip", size=new FileInfo(full).Length, digest="sha256:" + Hash(full) };
-        var diff = new U.Asset { name="DeepSeek-Harness-Portable-1.1.0-Standard-from-1.0.0.zip", size=new FileInfo(patch).Length, digest="sha256:" + Hash(patch) };
-        var release = new U.Release { tag_name="v1.1.0", assets=new U.Asset[] { diff, all, new U.Asset { name="DeepSeek-Harness-Portable-2.0.0-Full.zip" } } };
+        var current = new U.Bundle { edition="Full", version="1.0.0" };
+        var all = new U.Asset { name="DeepSeek-Harness-Portable-1.1.0-Full.zip", size=new FileInfo(full).Length, digest="sha256:" + Hash(full) };
+        var diff = new U.Asset { name="DeepSeek-Harness-Portable-1.1.0-Full-from-1.0.0.zip", size=new FileInfo(patch).Length, digest="sha256:" + Hash(patch) };
+        var release = new U.Release { tag_name="v1.1.0", assets=new U.Asset[] { diff, all, new U.Asset { name="DeepSeek-Harness-Portable-2.0.0-Other.zip" } } };
         bool delta; string target;
         Check(U.Select(release, current, false, out target, out delta) == diff && delta, "patch choice");
         Check(U.Select(release, current, true, out target, out delta) == all && !delta, "full fallback");
+        current.edition="Other"; Check(U.Select(release,current,false,out target,out delta)==null, "foreign package");
+        current.edition="Full";
         release.prerelease=true; Check(U.Select(release,current,false,out target,out delta)==null, "prerelease"); release.prerelease=false;
         current.version="1.1.0"; Check(U.Select(release,current,false,out target,out delta)==null, "same version");
         var pending = new U.Pending { version="1.1.0", from="1.0.0", delta=true, sha=Hash(patch) };

@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    一键构建 DeepSeek Harness 免安装便携版（Windows）。
+    一键构建 DeepSeek Harness 完整版（Windows x64）。
 
 .DESCRIPTION
     从官方渠道获取全部组件并组装出可独立运行的便携目录：
@@ -17,7 +17,7 @@
     DSH 0.3 起要求 Node.js 24.22.3+（24.x）或 26.13.1+。
 
 .PARAMETER DshVersion
-    官方 dsh 包版本，默认 0.3.0-rc.4（官方 npm latest 标签）。
+    官方 dsh 包版本，默认 0.3.0-rc.4。
     如需改用预览版本，传具体的发布号（如 -DshVersion "0.4.0-alpha.1"）。
 
 .PARAMETER Registry
@@ -32,14 +32,12 @@
     故默认改用构建临时目录。
 
 .PARAMETER OutDir
-    输出目录，默认 <脚本目录>\dist。
+    输出目录，默认 <脚本目录>\dist-full。
 
-.PARAMETER Edition
-    Standard 去掉开发及调试文件；Full 保留全部 npm 文件。两版均保留 Office 引擎。
 .PARAMETER PortableVersion
     独立的便携版版本号，严格使用三段数字。发布新版本时必须递增。
 .PARAMETER PreviousDir
-    指向上一个同版型解压目录，与 -Zip 配合生成增量包。
+    指向上一版本的完整版解压目录，与 -Zip 配合生成增量包。
 .PARAMETER Zip
     组装完成后打包为 zip（只收录发布清单和依赖，排除本机数据）。
 
@@ -53,6 +51,7 @@
         -Registry "https://registry.npmmirror.com/" `
         -NodeMirror "https://npmmirror.com/mirrors/node/"
 #>
+[CmdletBinding()]
 param(
     [string]$NodeVersion = "v24.24.0",
     [string]$DshVersion = "0.3.0-rc.4",
@@ -60,7 +59,6 @@ param(
     [string]$NodeMirror = "https://nodejs.org/dist/",
     [string]$CacheDir = "",
     [string]$OutDir = "",
-    [ValidateSet('Standard','Full')][string]$Edition = 'Standard',
     [string]$PortableVersion = '1.0.0',
     [string]$PreviousDir = '',
     [switch]$Zip
@@ -68,16 +66,14 @@ param(
 
 $ErrorActionPreference = "Stop"
 $scriptDir = $PSScriptRoot
-$Edition = [Globalization.CultureInfo]::InvariantCulture.TextInfo.ToTitleCase($Edition.ToLowerInvariant())
 if ($PortableVersion -cnotmatch '^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$') { throw '请输入三段数字的便携版版本号' }
-$folder = if ($Edition -eq 'Standard') { 'dist' } else { 'dist-' + $Edition.ToLowerInvariant() }
-if ([string]::IsNullOrWhiteSpace($OutDir)) { $OutDir = Join-Path $scriptDir $folder }
+if ([string]::IsNullOrWhiteSpace($OutDir)) { $OutDir = Join-Path $scriptDir 'dist-full' }
 if ($PreviousDir) {
     if (-not $Zip) { throw '生成差分包需要 -Zip' }
     $PreviousDir = (Resolve-Path -LiteralPath $PreviousDir).Path
     if ($PreviousDir.TrimEnd('\') -eq $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir).TrimEnd('\')) { throw '请使用独立的旧版目录，不能覆盖差分基线' }
     $prior = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PreviousDir 'portable.json') | ConvertFrom-Json
-    if ($prior.edition -cne $Edition -or $prior.version -cnotmatch '^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$' -or [version]$prior.version -ge [version]$PortableVersion) { throw '需要同一版型且版本较低的旧目录' }
+    if ($prior.edition -cne 'Full' -or $prior.version -cnotmatch '^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$' -or [version]$prior.version -ge [version]$PortableVersion) { throw '增量基线必须为更早的完整版' }
 }
 $OutDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir)
 if ($CacheDir) { $CacheDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CacheDir) }
@@ -222,7 +218,7 @@ function Install-Dsh($stage) {
 $id = [Guid]::NewGuid().ToString("N")
 $stage = Join-Path $OutDir (".build-" + $id)
 $zipTemp = Join-Path $scriptDir (".release-" + $id + ".tmp")
-$prefix = "DeepSeek-Harness-Portable-$PortableVersion-$Edition"
+$prefix = "DeepSeek-Harness-Portable-$PortableVersion-Full"
 $zipPath = Join-Path $scriptDir "$prefix.zip"
 $deltaTemp = "$zipTemp.delta"
 if ($PreviousDir) { $deltaPath = Join-Path $scriptDir "$prefix-from-$($prior.version).zip" }
@@ -244,7 +240,7 @@ try {
             $installed = Get-Content -LiteralPath (Join-Path $modules '@deepseek-ai\dsh\package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
             $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
             $oldInfo = Get-Content -LiteralPath $info -Raw -Encoding UTF8 | ConvertFrom-Json
-            $reuse = $oldInfo.edition -ceq $Edition -and $oldInfo.version -ceq $PortableVersion -and $installed.version -ceq $DshVersion -and $manifest.dependencies.'@deepseek-ai/dsh' -ceq $DshVersion
+            $reuse = $oldInfo.edition -ceq 'Full' -and $oldInfo.version -ceq $PortableVersion -and $installed.version -ceq $DshVersion -and $manifest.dependencies.'@deepseek-ai/dsh' -ceq $DshVersion
         } catch { $reuse = $false }
     }
     $publish = $files
@@ -261,10 +257,9 @@ try {
         }
         Install-Dsh $stage
         $modules = Join-Path $stage 'node_modules'
-        [PortablePack]::Trim($modules, $Edition)
         $publish += 'node_modules'
     }
-    $metadata = @{ version=$PortableVersion; edition=$Edition; dsh=$DshVersion; node=$NodeVersion } | ConvertTo-Json
+    $metadata = @{ version=$PortableVersion; edition='Full'; dsh=$DshVersion; node=$NodeVersion } | ConvertTo-Json
     [IO.File]::WriteAllText((Join-Path $stage 'portable.json'), $metadata, [Text.UTF8Encoding]::new($false))
     $entry = Join-Path $modules '@deepseek-ai\dsh\lib\bin.js'
     $actual = & $nodeExeSrc $entry --version
@@ -288,7 +283,7 @@ try {
         $assets = @((Publish-Zip $zipTemp $zipPath))
         if ($PreviousDir) { $assets += (Publish-Zip $deltaTemp $deltaPath) }
         $index = @{ assets=$assets } | ConvertTo-Json -Depth 5
-        [IO.File]::WriteAllText((Join-Path $scriptDir "portable-$Edition.json"), $index, [Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText((Join-Path $scriptDir 'portable-Full.json'), $index, [Text.UTF8Encoding]::new($false))
     }
     Ok "便携目录: $OutDir（DSH $actual / Node.js $actualNodeVersion）"
 } finally {

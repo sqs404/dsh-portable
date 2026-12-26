@@ -4,7 +4,7 @@ DeepSeek Harness 免安装便携版（Windows）使用说明
 一、这是什么
 ------------
 DeepSeek Harness 的 Windows 免安装版：
-内置官方 Node.js 运行时与所选版型的程序包，解压后双击即可使用。
+内置官方 Node.js 运行时、完整依赖及原生 Office 引擎，解压后双击即可使用。
 
   - 本机无需安装任何软件（Node.js 已内置）
   - 启动器仅为子进程设置 DSH_HOME，不修改系统环境变量
@@ -51,11 +51,11 @@ DeepSeek Harness 的 Windows 免安装版：
   LICENSE / THIRD_PARTY_NOTICES.md   许可证与第三方声明
   README.md / 使用说明.txt    使用文档
 
-六、自动更新与版型
+六、自动更新与回滚
 ------------------
-查看 portable.json 确认版本。两版均保留 Office 引擎及自动更新。
-推荐日常使用 Standard；Full 额外保留开发和调试文件，便于排查依赖问题。
-启动后每天最多自动检查一次 GitHub 最新正式版，同版型优先下载差分包。
+本项目只发布 Windows x64 完整版。便携版及内置组件版本见 portable.json。
+通过启动器运行后，每 24 小时最多检查一次 GitHub 最新正式发布。
+有匹配且更小的增量包时优先下载，否则下载完整 ZIP。下载和安装前均校验 SHA-256。
 下次启动前安装已校验的更新，保留 data 和 port.txt。请定期备份 data。
 查看 .portable-update\update.log 了解状态。新建 disable-auto-update.txt 可停用。
 先关闭服务，在便携目录打开 PowerShell，可执行：
@@ -68,5 +68,5 @@ DeepSeek Harness 的 Windows 免安装版：
 - 官方标注 DeepSeek Harness 为开发者预览版，可能快速迭代、有不兼容变更
 - Agent 可能修改文件、执行命令，请从测试目录开始使用
 - 需要联网使用模型 API 与联网搜索；离线时程序可启动但无法调用模型
-- 仅支持 64 位 Windows 10 及以上系统
+- 仅支持 Windows 10 / 11 x64
 - 许可证：MIT（见根目录 LICENSE 与 THIRD_PARTY_NOTICES.md）
