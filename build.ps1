@@ -34,6 +34,12 @@
 .PARAMETER OutDir
     输出目录，默认 <脚本目录>\dist。
 
+.PARAMETER Edition
+    Standard 去掉开发及调试文件；Full 保留全部 npm 文件。两版均保留 Office 引擎。
+.PARAMETER PortableVersion
+    独立的便携版版本号，严格使用三段数字。发布新版本时必须递增。
+.PARAMETER PreviousDir
+    指向上一个同版型解压目录，与 -Zip 配合生成增量包。
 .PARAMETER Zip
     组装完成后打包为 zip（只收录发布清单和依赖，排除本机数据）。
 
@@ -54,12 +60,25 @@ param(
     [string]$NodeMirror = "https://nodejs.org/dist/",
     [string]$CacheDir = "",
     [string]$OutDir = "",
+    [ValidateSet('Standard','Full')][string]$Edition = 'Standard',
+    [string]$PortableVersion = '1.0.0',
+    [string]$PreviousDir = '',
     [switch]$Zip
 )
 
 $ErrorActionPreference = "Stop"
 $scriptDir = $PSScriptRoot
-if ([string]::IsNullOrWhiteSpace($OutDir)) { $OutDir = Join-Path $scriptDir "dist" }
+$Edition = [Globalization.CultureInfo]::InvariantCulture.TextInfo.ToTitleCase($Edition.ToLowerInvariant())
+if ($PortableVersion -cnotmatch '^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$') { throw '请输入三段数字的便携版版本号' }
+$folder = if ($Edition -eq 'Standard') { 'dist' } else { 'dist-' + $Edition.ToLowerInvariant() }
+if ([string]::IsNullOrWhiteSpace($OutDir)) { $OutDir = Join-Path $scriptDir $folder }
+if ($PreviousDir) {
+    if (-not $Zip) { throw '生成差分包需要 -Zip' }
+    $PreviousDir = (Resolve-Path -LiteralPath $PreviousDir).Path
+    if ($PreviousDir.TrimEnd('\') -eq $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir).TrimEnd('\')) { throw '请使用独立的旧版目录，不能覆盖差分基线' }
+    $prior = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PreviousDir 'portable.json') | ConvertFrom-Json
+    if ($prior.edition -cne $Edition -or $prior.version -cnotmatch '^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$' -or [version]$prior.version -ge [version]$PortableVersion) { throw '需要同一版型且版本较低的旧目录' }
+}
 $OutDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir)
 if ($CacheDir) { $CacheDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CacheDir) }
 $work = Join-Path $env:TEMP "dsh-build-work"
@@ -171,27 +190,15 @@ function Publish-Runtime($stage, $destination, $names) {
     }
 }
 
-# 只递归 node_modules。拒绝链接，防止跟随联接点收录目录外的内容。
-function Add-ReleaseItem($archive, [string]$path, [string]$name) {
-    $attributes = [IO.File]::GetAttributes($path)
-    if ($attributes -band [IO.FileAttributes]::ReparsePoint) { throw "发布目录中存在链接：$name" }
-    if ($attributes -band [IO.FileAttributes]::Directory) {
-        foreach ($child in [IO.Directory]::EnumerateFileSystemEntries($path)) {
-            Add-ReleaseItem $archive $child ($name + "/" + [IO.Path]::GetFileName($child))
-        }
-    } else {
-        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $path, $name) | Out-Null
-    }
-}
-
-function New-ReleaseZip($path, $stage, $files, $modules) {
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    Add-Type -AssemblyName System.IO.Compression
-    $archive = [IO.Compression.ZipFile]::Open($path, [IO.Compression.ZipArchiveMode]::Create)
-    try {
-        foreach ($name in $files) { Add-ReleaseItem $archive (Join-Path $stage $name) $name }
-        Add-ReleaseItem $archive $modules 'node_modules'
-    } finally { $archive.Dispose() }
+function Publish-Zip($source, $path) {
+    if ([IO.File]::Exists($path)) {
+        [IO.File]::Replace($source, $path, "$source.previous")
+        [IO.File]::Delete("$source.previous")
+    } else { [IO.File]::Move($source, $path) }
+    $digest = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText("$path.sha256", $digest + "  " + [IO.Path]::GetFileName($path) + "`n", [Text.Encoding]::ASCII)
+    Ok "ZIP: $path"
+    return @{ name=[IO.Path]::GetFileName($path); size=(Get-Item -LiteralPath $path).Length; digest="sha256:$digest" }
 }
 
 function Install-Dsh($stage) {
@@ -206,7 +213,7 @@ function Install-Dsh($stage) {
     $npm = Join-Path $nodeRoot "node_modules\npm\bin\npm-cli.js"
     Push-Location -LiteralPath $stage
     try {
-        & $nodeExeSrc $npm install --registry $Registry --cache $CacheDir --ignore-scripts --no-audit --no-fund --engine-strict --package-lock=true --workspaces=false
+        & $nodeExeSrc $npm install --prefer-offline --registry $Registry --cache $CacheDir --ignore-scripts --no-audit --no-fund --engine-strict --package-lock=true --workspaces=false
         if ($LASTEXITCODE -ne 0) { throw "npm 安装失败，请检查镜像、网络及 Node 版本。" }
     } finally { Pop-Location }
 }
@@ -215,9 +222,12 @@ function Install-Dsh($stage) {
 $id = [Guid]::NewGuid().ToString("N")
 $stage = Join-Path $OutDir (".build-" + $id)
 $zipTemp = Join-Path $scriptDir (".release-" + $id + ".tmp")
-$zipPath = Join-Path $scriptDir "DeepSeek-Harness-Portable-$DshVersion.zip"
+$prefix = "DeepSeek-Harness-Portable-$PortableVersion-$Edition"
+$zipPath = Join-Path $scriptDir "$prefix.zip"
+$deltaTemp = "$zipTemp.delta"
+if ($PreviousDir) { $deltaPath = Join-Path $scriptDir "$prefix-from-$($prior.version).zip" }
 $launcher = "启动 DeepSeek Harness.exe"
-$files = @($launcher, 'node.exe', 'LICENSE', 'README.md', '使用说明.txt', 'THIRD_PARTY_NOTICES.md', 'package.json', 'package-lock.json')
+$files = @($launcher, 'portable.json', 'node.exe', 'LICENSE', 'README.md', '使用说明.txt', 'THIRD_PARTY_NOTICES.md', 'package.json', 'package-lock.json')
 $success = $false
 New-Item -ItemType Directory -Path $stage -ErrorAction Stop | Out-Null
 try {
@@ -228,11 +238,13 @@ try {
     $modules = Join-Path $OutDir 'node_modules'
     $lock = Join-Path $OutDir 'package-lock.json'
     $reuse = $false
-    if ((Test-Path -LiteralPath $lock) -and (Test-Path -LiteralPath (Join-Path $modules '@deepseek-ai\dsh\lib\bin.js'))) {
+    $info = Join-Path $OutDir 'portable.json'
+    if (-not $Zip -and (Test-Path -LiteralPath $info) -and (Test-Path -LiteralPath $lock) -and (Test-Path -LiteralPath (Join-Path $modules '@deepseek-ai\dsh\lib\bin.js'))) {
         try {
             $installed = Get-Content -LiteralPath (Join-Path $modules '@deepseek-ai\dsh\package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
             $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
-            $reuse = $installed.version -ceq $DshVersion -and $manifest.dependencies.'@deepseek-ai/dsh' -ceq $DshVersion
+            $oldInfo = Get-Content -LiteralPath $info -Raw -Encoding UTF8 | ConvertFrom-Json
+            $reuse = $oldInfo.edition -ceq $Edition -and $oldInfo.version -ceq $PortableVersion -and $installed.version -ceq $DshVersion -and $manifest.dependencies.'@deepseek-ai/dsh' -ceq $DshVersion
         } catch { $reuse = $false }
     }
     $publish = $files
@@ -240,16 +252,26 @@ try {
         Ok "复用已安装的 @deepseek-ai/dsh@$DshVersion"
         Copy-Item -LiteralPath $manifestPath, $lock -Destination $stage
     } else {
+        # 发布包总是从干净的临时安装生成，避免夹带本地依赖目录中的私有文件。
+        Add-Type -AssemblyName System.IO.Compression,System.IO.Compression.FileSystem
+        if (-not ('PortablePack' -as [type])) {
+            $packSource = Join-Path $scriptDir 'pack.cs'
+            if ($PSVersionTable.PSVersion.Major -ge 6) { Add-Type -Path $packSource }
+            else { Add-Type -Path $packSource -ReferencedAssemblies @('System.IO.Compression','System.IO.Compression.FileSystem','System','System.Core') }
+        }
         Install-Dsh $stage
         $modules = Join-Path $stage 'node_modules'
+        [PortablePack]::Trim($modules, $Edition)
         $publish += 'node_modules'
     }
+    $metadata = @{ version=$PortableVersion; edition=$Edition; dsh=$DshVersion; node=$NodeVersion } | ConvertTo-Json
+    [IO.File]::WriteAllText((Join-Path $stage 'portable.json'), $metadata, [Text.UTF8Encoding]::new($false))
     $entry = Join-Path $modules '@deepseek-ai\dsh\lib\bin.js'
     $actual = & $nodeExeSrc $entry --version
     if ($LASTEXITCODE -ne 0 -or [string]$actual -cne $DshVersion) { throw "DSH 版本校验失败，预期 $DshVersion，实际 $actual" }
     Step "编译启动器并组装便携目录"
     $exe = Join-Path $stage $launcher
-    & $csc /nologo /target:winexe /codepage:65001 /r:System.Windows.Forms.dll "/out:$exe" (Join-Path $scriptDir "launcher.cs")
+    & $csc /nologo /target:winexe /codepage:65001 /r:System.Windows.Forms.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll /r:System.Web.Extensions.dll "/out:$exe" (Join-Path $scriptDir "launcher.cs") (Join-Path $scriptDir "update.cs")
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $exe)) { throw "启动器编译失败" }
     Copy-Item -LiteralPath $nodeExeSrc -Destination (Join-Path $stage 'node.exe')
     foreach ($name in 'LICENSE', 'README.md', 'docs\使用说明.txt', 'THIRD_PARTY_NOTICES.md') {
@@ -257,21 +279,20 @@ try {
     }
     if ($Zip) {
         Step "打包干净的 ZIP"
-        New-ReleaseZip $zipTemp $stage $files $modules
+        [PortablePack]::Zip($zipTemp, $stage, $files, '')
+        if ($PreviousDir) { [PortablePack]::Zip($deltaTemp, $stage, $files, $PreviousDir) }
     }
     Publish-Runtime $stage $OutDir $publish
     $success = $true
     if ($Zip) {
-        if ([IO.File]::Exists($zipPath)) {
-            $oldZip = $zipTemp + ".previous"
-            [IO.File]::Replace($zipTemp, $zipPath, $oldZip)
-            [IO.File]::Delete($oldZip)
-        }
-        else { [IO.File]::Move($zipTemp, $zipPath) }
-        Ok "ZIP: $zipPath"
+        $assets = @((Publish-Zip $zipTemp $zipPath))
+        if ($PreviousDir) { $assets += (Publish-Zip $deltaTemp $deltaPath) }
+        $index = @{ assets=$assets } | ConvertTo-Json -Depth 5
+        [IO.File]::WriteAllText((Join-Path $scriptDir "portable-$Edition.json"), $index, [Text.UTF8Encoding]::new($false))
     }
     Ok "便携目录: $OutDir（DSH $actual / Node.js $actualNodeVersion）"
 } finally {
+    if ([IO.File]::Exists($deltaTemp)) { [IO.File]::Delete($deltaTemp) }
     if ([IO.File]::Exists($zipTemp)) { [IO.File]::Delete($zipTemp) }
     $backup = Join-Path $stage 'previous'
     if (-not $success -and (Test-Path -LiteralPath $backup) -and (Get-ChildItem -LiteralPath $backup -Force | Select-Object -First 1)) {

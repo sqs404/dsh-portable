@@ -1,6 +1,10 @@
 # 构建产物（不提交）
 /dist*/
 /*.zip
+/*.zip.sha256
+/portable-*.json
+/.release-*.tmp*
+/.portable-update/
 
 # 本地数据与日志
 /data/

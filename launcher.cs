@@ -16,9 +16,15 @@ static class DshLauncher
     static StreamWriter logWriter;
     static string loginUrl;
 
-    static int Main()
+    static int Main(string[] args)
     {
-        try { return Run(); }
+        try
+        {
+            string root = AppDomain.CurrentDomain.BaseDirectory;
+            bool skip = args.Length == 1 && args[0] == "--skip-update";
+            if (args.Length != 0 && !skip) return PortableUpdate.Command(root, args);
+            using (PortableUpdate.Running(root)) return Run(skip);
+        }
         catch (Exception ex) { Fail("无法启动便携版：" + ex.Message); return 1; }
         finally
         {
@@ -30,7 +36,7 @@ static class DshLauncher
         }
     }
 
-    static int Run()
+    static int Run(bool skipUpdate)
     {
         string baseDir = AppDomain.CurrentDomain.BaseDirectory;
         string nodeExe = Path.Combine(baseDir, "node.exe");
@@ -79,6 +85,7 @@ static class DshLauncher
                 Fail("端口 " + port + " 已被其他程序占用，请在 port.txt 中指定另一个端口。");
                 return 1;
             }
+            if (!skipUpdate && PortableUpdate.Handoff(baseDir, false, false)) return 0;
             Directory.CreateDirectory(dataDir);
             return Serve(baseDir, nodeExe, entry, dataDir, port, reopen);
         }
@@ -149,6 +156,7 @@ static class DshLauncher
             }
 
             // 启动期间的重复双击合并为一次。就绪后可再次双击打开新的浏览器页面。
+            PortableUpdate.Background(baseDir);
             reopen.Reset();
             WaitHandle[] running = { exited, reopen };
             do

@@ -1,6 +1,6 @@
 # DeepSeek Harness 免安装便携版（Windows）构建工程
 
-DeepSeek Harness 的 Windows 免安装便携版：内置官方 Node.js 与全部程序包，解压后双击启动器即可使用，无需安装任何软件。
+DeepSeek Harness 的 Windows 免安装便携版：内置官方 Node.js 与所选版型的程序包，解压后双击启动器即可使用，无需安装任何软件。
 
 本仓库提供启动器源码（C#）、一键构建脚本与使用文档。
 
@@ -8,11 +8,40 @@ DeepSeek Harness 的 Windows 免安装便携版：内置官方 Node.js 与全部
 
 从 [Releases](https://github.com/sqs404/dsh-portable/releases) 下载最新压缩包，解压后双击「启动 DeepSeek Harness.exe」即可使用（默认端口 3081）。
 
+## 版型与自动更新
+
+便携版版本号和 DSH 版本号分开管理。便携版 `1.0.0` 内置 DSH `0.3.0-rc.4`，可在 `portable.json` 查看版型和版本。
+
+| 版型 | 用途 | 默认目录 |
+| --- | --- | --- |
+| Standard | 推荐。去除调试符号、源码映射、类型声明、部分包的开发源码和非目标架构预编译件，保留 Windows x64 Office 引擎 | `dist` |
+| Full | 保留 npm 在 Windows x64 上安装的全部依赖文件，便于调试 | `dist-full` |
+
+两版均保留原生 Office 引擎和自动更新。Full 方便调试依赖，并不增加模型能力或解锁额外功能。
+
+首次从旧便携版迁移：关闭服务，备份旧 `data`，将新版解压到新目录，按需复制 `data` 和 `port.txt`，不要覆盖混装。旧启动器没有自动更新能力。
+
+- 启动器在服务就绪后后台检查本仓库的 GitHub `releases/latest`，每 24 小时最多自动检查一次。不会跟随 npm 自动切换上游版本，也不会跨版型升级。网络异常不阻止使用。
+- 只接受符合命名规则的较新正式发布附件。优先下载匹配当前版本且较小的增量包，否则下载同版型完整 ZIP。下载时按 GitHub API 提供的 SHA-256 校验。API 限流时改用同仓库最新发布的 `portable-版型.json` 清单进行校验，安装前复核；缺少摘要则拒绝。差分校验失败后下次检查改用完整包。请勿将未经信任的文件放入程序目录。
+- 更新在关闭服务后下次启动时安装，不中断当前会话。下载未完成就退出时，下次检查重新下载。更新缓存、日志及上一版程序在 `.portable-update`，更新时请预留完整安装包和临时目录所需空间。
+- 不覆盖 `data`、`port.txt` 和其他用户文件。回滚只恢复程序，不撤销 DSH 的数据迁移。安装前备份重要数据。
+- 在启动器同目录新建 `disable-auto-update.txt` 停用自动检查及自动安装，删除后恢复。命令行直接启动 Node 不触发更新。
+
+在便携目录 PowerShell 里执行（建议先关闭服务）：
+
+```powershell
+& ".\启动 DeepSeek Harness.exe" --update    # 手动检查，下载完成后确认安装
+& ".\启动 DeepSeek Harness.exe" --rollback  # 恢复上一版并停用自动更新
+```
+
 ## 仓库内容
 
 ```
 dsh-portable/
 ├── launcher.cs                 启动器源码（C#）
+├── update.cs                   自动更新与安装回滚
+├── pack.cs                     分版裁剪、打包及差分索引
+├── tests/                      服务回归和更新器测试
 ├── build.ps1                   一键构建脚本（下载 Node → 安装依赖 → 编译 → 组装）
 ├── docs/使用说明.txt            成品内置的中文使用说明
 ├── LICENSE / THIRD_PARTY_NOTICES.md
@@ -54,22 +83,25 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -Zip `
 `-OutDir` 请选择空目录或原便携版构建目录。升级前请先关闭服务并备份 `data\`。
 打包只收录运行时、依赖、清单、启动器和随附文档，不包含 `data\`、日志、`port.txt` 和其他根目录文件。不要直接压缩用过的整个目录。
 
-### 手动构建（需要另备 npm）
+### 构建与发布其他版型
 
-```bat
-:: 1. Node.js 运行时
-::    从 https://nodejs.org/dist/v24.24.0/node-v24.24.0-win-x64.zip 解压出 node.exe
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Edition Full -Zip
+# 示例：基于独立目录中已解压的 1.0.0 标准版生成下一版标准 ZIP 和增量 ZIP
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Edition Standard -PortableVersion 1.0.1 -PreviousDir C:\previous\standard -Zip
+```
 
-:: 2. 官方运行时依赖
-mkdir dist && cd dist
-echo {"name":"dsh-portable-runtime","private":true,"dependencies":{"@deepseek-ai/dsh":"0.3.0-rc.4"}}> package.json
-npm install --ignore-scripts --no-audit --no-fund
+发布前递增 `-PortableVersion`（三段数字），按需设置 `-DshVersion`。`-Zip` 总是安装干净的新依赖，使用 npm 缓存加速。`-PreviousDir` 只用于读取同版型的旧文件，不会被写入。差分包包含新增或改变的文件和可复用文件的哈希清单，不是独立安装包。
 
-:: 3. 编译启动器（Windows 自带 .NET Framework 编译器）
-C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /codepage:65001 ^
-    /r:System.Windows.Forms.dll /out:"启动 DeepSeek Harness.exe" ..\launcher.cs
+每次将各版型完整包 `DeepSeek-Harness-Portable-版本-版型.zip`、可选差分包 `DeepSeek-Harness-Portable-版本-版型-from-旧版本.zip`、对应 `.sha256` 和每个版型生成的 `portable-版型.json` 一起上传到同一正式 Release，设为 Latest。不要重命名附件。发布摘要来自 GitHub 或同一发布的校验清单，不等同于独立代码签名。
 
-:: 4. 把 node.exe 复制进 dist 即完成；双击启动器即可运行
+### 自动化测试
+
+```powershell
+# 先用默认参数成功构建以填充本地 npm 缓存
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\regression.ps1 -Edition Standard
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\regression.ps1 -Edition Full
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\update.ps1
 ```
 
 ## 使用方法

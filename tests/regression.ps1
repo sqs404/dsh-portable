@@ -1,5 +1,5 @@
 ﻿# 先用默认参数成功构建一次，以便本测试复用 npm 离线缓存。
-param()
+param([ValidateSet('Standard','Full')][string]$Edition = 'Standard')
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $scratch = Join-Path $env:TEMP ('dsh-test 便携-' + [guid]::NewGuid().ToString('N'))
@@ -13,10 +13,11 @@ $first = $null
 $listener = $null
 function Assert-True($ok, $message) { if (-not $ok) { throw $message } }
 function Build-Test([string[]]$options, [switch]$expectFailure) {
+    if ($options -notcontains '-OutDir') { $options += @('-OutDir', $out) }
     $previous = $ErrorActionPreference
     try {
         $ErrorActionPreference = 'Continue'
-        $output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $scratch "build.ps1") @options 2>&1
+        $output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $scratch "build.ps1") -Edition $Edition @options 2>&1
         $code = $LASTEXITCODE
     } finally { $ErrorActionPreference = $previous }
     if (($code -ne 0) -ne [bool]$expectFailure) { throw ($output | Out-String) }
@@ -42,7 +43,7 @@ function Wait-Opened($count) {
 try {
     $env:npm_config_offline = 'true'
     New-Item -ItemType Directory -Path $scratch | Out-Null
-    foreach ($name in 'build.ps1', 'docs', 'LICENSE', 'README.md', 'THIRD_PARTY_NOTICES.md') {
+    foreach ($name in 'build.ps1', 'pack.cs', 'update.cs', 'docs', 'LICENSE', 'README.md', 'THIRD_PARTY_NOTICES.md') {
         Copy-Item -LiteralPath (Join-Path $root $name) -Destination $scratch -Recurse
     }
     # 只在临时副本替换界面交互：不打开浏览器、不输出 token，实际请求 DSH 首页。
@@ -66,6 +67,7 @@ try {
     Assert-True ($cs.Contains('opened.txt') -and $cs.Contains('error.txt')) '测试界面替换失效'
     [IO.File]::WriteAllText((Join-Path $scratch 'launcher.cs'), $cs)
     Build-Test -options @()
+    [IO.File]::WriteAllText((Join-Path $out 'disable-auto-update.txt'), '')
     $manifest = Join-Path $out 'package.json'
     $before = (Get-FileHash -LiteralPath $manifest).Hash
     $data = New-Item -ItemType Directory -Path (Join-Path $out 'data') -Force
@@ -87,6 +89,13 @@ try {
         $names = $zip.Entries.FullName
         Assert-True ($names -contains '启动 DeepSeek Harness.exe' -and $names -contains '使用说明.txt' -and $names -contains 'node_modules/@deepseek-ai/dsh/lib/bin.js') '发布包缺文件'
         Assert-True (-not ($names -match '^(data[/\\]|private\.txt|port\.txt|dsh-console\.log)')) 'ZIP 收录了本机数据'
+        Assert-True ($names -contains 'portable.json') '缺少更新元数据'
+        Assert-True ($names -contains 'node_modules/@deepseek-ai/libreoffice-kit-win32-x64/bin/dsoffice.exe') '缺少原生 Office 引擎'
+        if ($Edition -eq 'Full') {
+            Assert-True (@($names -match '\.js\.map$').Count -gt 0) '完整版缺少源码映射'
+        } else {
+            Assert-True (-not ($names -match '(\.js\.map|\.d\.ts|\.pdb)$|node-pty/prebuilds/win32-arm64/')) '精简遗漏'
+        }
     } finally { $zip.Dispose() }
     Write-Host 'PASS: 发布包排除用户数据并保留中文文件名'
     $assembly = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($exe))
