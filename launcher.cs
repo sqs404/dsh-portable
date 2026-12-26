@@ -1,22 +1,10 @@
-﻿// DeepSeek Harness 便携版启动器 v3
-// 编译: C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /r:System.Windows.Forms.dll /out:"启动 DeepSeek Harness.exe" launcher.cs
-// 行为:
-//   1) 默认端口 3081；同目录 port.txt（纯数字）可覆盖
-//   2) 若端口已被占用 → 优先用 dsh-console.log 中现有实例的 token 地址打开浏览器并退出（不重复启动）
-//   3) 设置 DSH_HOME 指向自身 data\（数据全部隔离在便携目录内）
-//   4) 启动内置 node.exe 运行 node_modules\@deepseek-ai\dsh\lib\bin.js web --port <端口> --no-open
-//      （--no-open 关闭新版 dsh 自带的浏览器打开，由本启动器统一负责打开一次）
-//   5) 关键：0.1.2-alpha 起 Web 界面启用进程 token 鉴权，直接访问 http://127.0.0.1:<端口>
-//      会返回 401。启动器捕获 dsh 打印的 "dsh web: http://.../?token=xxx" 并打开该地址，
-//      由浏览器换取 30 天有效的会话 cookie；再次启动时复用日志中现有实例的 token 地址，
-//      老版本没有 token 时回退为打开裸地址。
-//   6) node 的 stdout/stderr 同时写入同目录 dsh-console.log，便于排查
-//   7) 若 node 在就绪前就退出 → 弹窗显示退出码与手动排查命令
-//   8) 等待 node 退出（关闭黑色命令行窗口即停止服务）
+﻿// Windows 便携版启动器。登录链接只保存在运行中的启动器内存中。
 using System;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -24,15 +12,25 @@ using System.Threading;
 static class DshLauncher
 {
     const int DEFAULT_PORT = 3081;
-    const int READY_SLOW_NOTICE_SECONDS = 90;   // 首次启动要初始化 profile，超过仅提示并继续等待
-    const int TOKEN_GRACE_SECONDS = 12;        // 端口就绪后再等一会儿 token 行（老版本直接超时回退）
-    const int EXISTING_INSTANCE_TOKEN_WAIT_MS = 3000; // 已有实例刚就绪时等 token 写入日志
-
     static readonly object Sync = new object();
-    static string tokenUrl = null;             // 捕获到的带 token 的首页地址
-    static StreamWriter logWriter = null;
+    static StreamWriter logWriter;
+    static string loginUrl;
 
     static int Main()
+    {
+        try { return Run(); }
+        catch (Exception ex) { Fail("无法启动便携版：" + ex.Message); return 1; }
+        finally
+        {
+            lock (Sync)
+            {
+                if (logWriter != null) logWriter.Dispose();
+                logWriter = null;
+            }
+        }
+    }
+
+    static int Run()
     {
         string baseDir = AppDomain.CurrentDomain.BaseDirectory;
         string nodeExe = Path.Combine(baseDir, "node.exe");
@@ -58,32 +56,36 @@ static class DshLauncher
             }
         }
 
-        // 可选端口：同目录 port.txt 内容为纯数字端口号
         string portFile = Path.Combine(baseDir, "port.txt");
-        if (File.Exists(portFile))
+        if (File.Exists(portFile) &&
+            (!int.TryParse(File.ReadAllText(portFile).Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out port)
+             || port < 1 || port > 65535))
         {
-            try
+            Fail("port.txt 必须是 1 到 65535 之间的整数；删除该文件可恢复默认端口 3081。");
+            return 1;
+        }
+
+        // 同一目录、同一端口的第二次启动只发信号，不读取旧日志，也不交换登录凭据。
+        string key;
+        using (SHA256 hash = SHA256.Create())
+            key = BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(baseDir.ToUpperInvariant())));
+        bool first;
+        using (EventWaitHandle reopen = new EventWaitHandle(false, EventResetMode.AutoReset,
+            @"Local\DshPortable-" + key + "-" + port, out first))
+        {
+            if (!first) { reopen.Set(); return 0; }
+            if (PortOpen("127.0.0.1", port))
             {
-                int parsed;
-                if (int.TryParse(File.ReadAllText(portFile).Trim(), out parsed) && parsed > 0 && parsed <= 65535)
-                    port = parsed;
+                Fail("端口 " + port + " 已被其他程序占用，请在 port.txt 中指定另一个端口。");
+                return 1;
             }
-            catch { /* 非法 port.txt 用默认端口 */ }
+            Directory.CreateDirectory(dataDir);
+            return Serve(baseDir, nodeExe, entry, dataDir, port, reopen);
         }
+    }
 
-        // 端口已被占用：优先打开同目录日志中现有实例的带 token 地址，避免新浏览器访问裸地址得到 401。
-        if (PortOpen("127.0.0.1", port))
-        {
-            string existingUrl = FindExistingInstanceUrl(port);
-            if (string.IsNullOrEmpty(existingUrl))
-                existingUrl = "http://127.0.0.1:" + port.ToString() + "/";
-            OpenBrowser(existingUrl);
-            return 0;
-        }
-
-        try { Directory.CreateDirectory(dataDir); }
-        catch (Exception ex) { Fail("无法创建数据目录: " + ex.Message); return 1; }
-
+    static int Serve(string baseDir, string nodeExe, string entry, string dataDir, int port, EventWaitHandle reopen)
+    {
         // 运行日志（每次启动覆盖，便于排查启动失败）
         try
         {
@@ -92,14 +94,12 @@ static class DshLauncher
         }
         catch { logWriter = null; }
 
-        // 关键：把 DSH 用户数据根指向自身 data\，不读写系统用户目录
-        Environment.SetEnvironmentVariable("DSH_HOME", dataDir);
-
         ProcessStartInfo psi = new ProcessStartInfo();
         psi.FileName = nodeExe;
+        psi.EnvironmentVariables["DSH_HOME"] = dataDir;
         // --no-open：新版 dsh 默认会自动打开浏览器，由启动器统一负责"就绪后打开一次"，
         // 这样既避免弹出两个页面，又能拿到 token 地址。
-        psi.Arguments = "\"" + entry + "\" web --port " + port.ToString() + " --no-open";
+        psi.Arguments = "\"" + entry + "\" web --host 127.0.0.1 --port " + port.ToString() + " --no-open";
         psi.WorkingDirectory = baseDir;
         psi.UseShellExecute = false;
         psi.RedirectStandardOutput = true;
@@ -109,141 +109,91 @@ static class DshLauncher
         psi.StandardErrorEncoding = new UTF8Encoding(false);
         psi.CreateNoWindow = false; // 双击时给 node 子进程一个可关闭的控制台窗口
 
-        Process p;
-        try { p = Process.Start(psi); }
-        catch (Exception ex) { Log("启动失败: " + ex.Message); Fail("启动 DeepSeek Harness 失败: " + ex.Message); return 1; }
-
-        p.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e) { OnLine(e.Data); };
-        p.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e) { OnLine(e.Data); };
-        p.BeginOutputReadLine();
-        p.BeginErrorReadLine();
-
-        // 轮询 token 地址 / 端口就绪（首次启动可能较慢），就绪后打开浏览器。
-        // 不设总超时：即使首次初始化超过 90 秒，服务就绪后仍应自动打开浏览器。
-        int waitedMs = 0;
-        int portReadyMs = -1;
-        bool slowNoticeLogged = false;
-        while (true)
+        using (Process child = new Process())
+        using (ManualResetEvent ready = new ManualResetEvent(false))
+        using (ManualResetEvent exited = new ManualResetEvent(false))
         {
-            string url;
-            lock (Sync) { url = tokenUrl; }
-            if (!string.IsNullOrEmpty(url))
+            child.StartInfo = psi;
+            child.EnableRaisingEvents = true;
+            child.Exited += delegate { try { exited.Set(); } catch (ObjectDisposedException) { } };
+            child.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e)
             {
+                if (e.Data == null) return;
+                Log(e.Data);
+                string url = ExtractLoginUrl(e.Data, port);
+                if (url == null) return;
+                lock (Sync) { loginUrl = url; }
+                ready.Set();
+            };
+            child.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e)
+            {
+                if (e.Data != null) Log(e.Data);
+            };
+            child.Start();
+            child.BeginOutputReadLine();
+            child.BeginErrorReadLine();
+
+            // 监听端口开放不等于初始化完成；只接受本次进程明确公告的本机入口。
+            WaitHandle[] startup = { exited, ready };
+            int state = WaitHandle.WaitAny(startup, 90000);
+            if (state == WaitHandle.WaitTimeout)
+            {
+                Log("启动超过 90 秒，继续等待 DSH 就绪。");
+                state = WaitHandle.WaitAny(startup);
+            }
+            if (state == 0 || child.HasExited)
+            {
+                child.WaitForExit();
+                Fail("DSH 就绪前退出，退出码 " + child.ExitCode + "。请查看 dsh-console.log。");
+                return child.ExitCode == 0 ? 1 : child.ExitCode;
+            }
+
+            // 启动期间的重复双击合并为一次。就绪后可再次双击打开新的浏览器页面。
+            reopen.Reset();
+            WaitHandle[] running = { exited, reopen };
+            do
+            {
+                if (child.HasExited) break;
+                string url;
+                lock (Sync) { url = loginUrl; }
                 OpenBrowser(url);
-                break;
-            }
-
-            if (PortOpen("127.0.0.1", port))
-            {
-                if (portReadyMs < 0) portReadyMs = waitedMs;
-                // 端口已就绪但还没拿到 token（老版本无 token 鉴权），再宽限一会儿
-                if (waitedMs - portReadyMs >= TOKEN_GRACE_SECONDS * 1000)
-                {
-                    OpenBrowser("http://127.0.0.1:" + port.ToString() + "/");
-                    break;
-                }
-            }
-
-            if (p.HasExited)
-            {
-                Fail("DeepSeek Harness 启动失败（进程提前退出，退出码 " + p.ExitCode + "）。\n\n"
-                    + "请查看同目录 dsh-console.log，或在命令行手动执行：\n"
-                    + "  node.exe node_modules\\@deepseek-ai\\dsh\\lib\\bin.js web --port " + port.ToString() + " --no-open");
-                return p.ExitCode;
-            }
-
-            if (!slowNoticeLogged && waitedMs >= READY_SLOW_NOTICE_SECONDS * 1000)
-            {
-                Log("启动等待超过 " + READY_SLOW_NOTICE_SECONDS + " 秒，继续等待服务就绪（可查看 dsh-console.log）");
-                slowNoticeLogged = true;
-            }
-
-            Thread.Sleep(500);
-            waitedMs += 500;
-        }
-
-        p.WaitForExit();
-        return p.ExitCode;
-    }
-
-    /// 逐行处理 node 输出：写日志，并捕获带 token 的首页地址。
-    static void OnLine(string line)
-    {
-        if (line == null) return;
-        Log(line);
-
-        // dsh web: http://127.0.0.1:3081/?token=xxxx
-        string url = ExtractTokenUrl(line);
-        if (!string.IsNullOrEmpty(url))
-        {
-            lock (Sync)
-            {
-                if (string.IsNullOrEmpty(tokenUrl)) tokenUrl = url;
-            }
+            } while (WaitHandle.WaitAny(running) == 1);
+            child.WaitForExit();
+            return child.ExitCode;
         }
     }
 
-    /// 从一行输出里提取带 token 的地址。
-    static string ExtractTokenUrl(string line)
+    static string ExtractLoginUrl(string line, int port)
     {
-        if (string.IsNullOrEmpty(line)) return null;
-        Match m = Regex.Match(line, @"https?://[^\s""']+[?&]token=[A-Za-z0-9_\-\.]+");
-        return m.Success ? m.Value : null;
-    }
-
-    /// 端口已被占用时，从上次启动日志里找回同一端口实例的带 token 地址。
-    static string FindExistingInstanceUrl(int port)
-    {
-        string logPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "dsh-console.log");
-        int waited = 0;
-        while (true)
-        {
-            try
-            {
-                if (File.Exists(logPath))
-                {
-                    string[] lines;
-                    using (FileStream fs = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-                    using (StreamReader reader = new StreamReader(fs, Encoding.UTF8, true))
-                    {
-                        lines = reader.ReadToEnd().Split(new string[] { "\r\n", "\n" }, StringSplitOptions.None);
-                    }
-                    for (int i = lines.Length - 1; i >= 0; i--)
-                    {
-                        string url = ExtractTokenUrl(lines[i]);
-                        Uri uri;
-                        if (!string.IsNullOrEmpty(url) && Uri.TryCreate(url, UriKind.Absolute, out uri) && uri.Port == port)
-                            return url;
-                    }
-                }
-            }
-            catch { }
-            if (waited >= EXISTING_INSTANCE_TOKEN_WAIT_MS) break;
-            Thread.Sleep(200);
-            waited += 200;
-        }
-        return null;
+        string root = "http://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture) + "/";
+        string prefix = "dsh web: " + root;
+        if (line == null || !line.StartsWith(prefix, StringComparison.Ordinal)) return null;
+        string query = line.Substring(prefix.Length);
+        if (query.Length != 0 && !Regex.IsMatch(query, @"\A\?token=[A-Za-z0-9_.-]+\z")) return null;
+        return root + query;
     }
 
     static void Log(string message)
     {
-        try
+        lock (Sync)
         {
-            if (logWriter != null) logWriter.WriteLine(DateTime.Now.ToString("HH:mm:ss") + " " + message);
+            if (logWriter == null) return;
+            string safe = Regex.Replace(message, @"(?i)([?&]token=)[^\s&#]+", "$1[已隐藏]");
+            try { logWriter.WriteLine(DateTime.Now.ToString("HH:mm:ss") + " " + safe); }
+            catch (IOException) { }
         }
-        catch { }
     }
 
     static void OpenBrowser(string url)
     {
-        Log("打开浏览器: " + url);
+        Log("打开浏览器");
         try
         {
             ProcessStartInfo psi = new ProcessStartInfo(url);
             psi.UseShellExecute = true;
             Process.Start(psi);
         }
-        catch (Exception ex) { Log("打开浏览器失败: " + ex.Message); }
+        catch (Exception) { Fail("无法打开默认浏览器。请检查默认浏览器设置后再次双击启动器。"); }
     }
 
     /// 尝试建立 TCP 连接判断端口是否已就绪。
@@ -254,7 +204,8 @@ static class DshLauncher
             using (TcpClient client = new TcpClient())
             {
                 IAsyncResult ar = client.BeginConnect(host, port, null, null);
-                if (!ar.AsyncWaitHandle.WaitOne(800)) return false;
+                using (WaitHandle wait = ar.AsyncWaitHandle)
+                    if (!wait.WaitOne(800)) return false;
                 client.EndConnect(ar);
                 return client.Connected;
             }

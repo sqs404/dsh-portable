@@ -46,12 +46,15 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -Zip `
 脚本执行：
 
 1. 下载官方 **Node.js**（默认 v24.24.0）并取出 `node.exe`；DSH 0.3 要求 Node.js 24.22.3+（24.x）或 26.13.1+，缓存版本不符会自动重新下载；
-2. 用 npm **扁平安装**官方发布包 `@deepseek-ai/dsh@0.3.0-rc.4`（`--ignore-scripts`，产物为纯真实目录、零链接）；检测到旧运行时版本会自动清理后重装；
+2. 用 npm **扁平安装**官方发布包 `@deepseek-ai/dsh@0.3.0-rc.4`（`--ignore-scripts`，产物为纯真实目录、零链接）；版本变化时先在临时目录安装、校验新运行时，再替换旧文件；
    想用预览版本可传具体发布号，例如 `-DshVersion "0.4.0-alpha.1"`；
 3. 用系统自带 `csc` 编译 `launcher.cs` 生成 `启动 DeepSeek Harness.exe`（每次构建都重新编译，避免沿用旧启动器）；
 4. 复制文档，组装出 `dist\` 便携目录（可选 `-Zip` 打包）。
 
-### 手动构建（等价步骤）
+`-OutDir` 请选择空目录或原便携版构建目录。升级前请先关闭服务并备份 `data\`。
+打包只收录运行时、依赖、清单、启动器和随附文档，不包含 `data\`、日志、`port.txt` 和其他根目录文件。不要直接压缩用过的整个目录。
+
+### 手动构建（需要另备 npm）
 
 ```bat
 :: 1. Node.js 运行时
@@ -77,14 +80,19 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /
 4. 关闭弹出的黑色命令行窗口即停止服务。
 
 - **自定义端口**：目录下新建 `port.txt` 写入端口号即可（默认 3081）；
-- **命令行启动**：`node.exe node_modules\@deepseek-ai\dsh\lib\bin.js web`。
+- **命令行启动**（在便携目录的 cmd 中执行，端口按需更换）：
+
+```bat
+set "DSH_HOME=%CD%\data"
+node.exe node_modules\@deepseek-ai\dsh\lib\bin.js web --host 127.0.0.1 --port 3081
+```
 
 ## 工作原理
 
-- 启动器（`launcher.cs`）通过 `DSH_HOME` 环境变量把用户数据根指向自身 `data\` 目录，实现数据完全隔离（不读写系统用户目录）；
-- **0.1.2-alpha 起 Web 界面启用进程 token 鉴权**，直接访问 `http://127.0.0.1:3081` 会返回 401（已有会话 cookie 时除外）；启动器捕获 node 输出的 `dsh web: http://.../?token=...` 并打开该地址，浏览器换取 30 天会话 cookie 后后续启动照常（node 输出同步写入 `dsh-console.log`）；若端口已有本便携版实例，再次启动时启动器优先复用日志里该实例的带 token 地址，避免打开裸地址得到 401；
-- 首次启动由官方 `dsh web` 自动初始化配置（`data\profiles\web`）并重建内部链接，全程无需联网；
-- node_modules 采用 npm 扁平安装（零 junction/symlink），因此 git clone、ZIP 解压、文件夹拷贝三种方式均不会产生损坏链接，这是"拷贝即用"的关键（pnpm 默认布局含数万个链接，分发后必然失效）。
+- 启动器为内置 Node 进程设置 `DSH_HOME`，首次运行自动初始化 `data\profiles\web`。
+- 登录地址仅取自当前进程公告的 `127.0.0.1` 和选定端口。启动器不从日志恢复登录链接，日志中的 token 参数会被隐藏。
+- 再次双击时，启动器通知同目录、同端口的运行实例重新打开浏览器；启动中的双击会合并。端口被其他程序占用时提示修改 `port.txt`。
+- 手动启动时，请打开终端打印的登录链接；无有效 Cookie 直接访问裸地址可能返回 401。
 
 ## 注意事项
 
